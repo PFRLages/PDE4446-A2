@@ -23,37 +23,45 @@ time.sleep(0.5)
 pan.change_duty_cycle(0)
 tilt.change_duty_cycle(0)
 
-# Control tuning values for 320x240 frame
-DEADBAND = 15    # Ignore small errors near the center
-KP = 0.035       # Controls how fast the servos react to error
+# Control tuning values for 640x480 display frame
+DEADBAND = 25    # Ignore small errors near the center
+KP = 0.025       # Controls how fast the servos react to error
 MAX_STEP = 6.0   # Max degrees to move per frame
 
-# Load the YOLO model
-model = YOLO("yolov8n.pt")
+# Load the exported NCNN YOLO model (exported at imgsz=320)
+model = YOLO("yolov8n_ncnn_model")
 
-# Setup the Raspberry Pi camera at 320x240 for faster inference
+# Capture full wide-angle HQ sensor scaled in hardware to 640x480 RGB888
 picam2 = Picamera2()
 picam2.configure(
     picam2.create_preview_configuration(
-        main={"size": (320, 240)}
+        main={"size": (640, 480), "format": "RGB888"},
+        sensor={"output_size": (2028, 1520)}
     )
 )
 picam2.start()
 
+# Ensure 100% of the 4056x3040 sensor is used without any digital crop
+picam2.set_controls({"ScalerCrop": (0, 0, 4056, 3040)})
+
+# Timestamp used to calculate live FPS
+prev_time = time.time()
+
 try:
     while True:
-        # Grab a frame from the camera
+        # Grab crisp 640x480 wide-angle frame
         frame = picam2.capture_array()
 
-        # Run YOLO detection on the frame
-        results = model(frame, verbose=False)
+        # Shrink a copy to 320x240 so YOLO NCNN stays fast (~6 FPS)
+        small_frame = cv2.resize(frame, (320, 240))
+        results = model(small_frame, imgsz=320, verbose=False)
 
-        # Find the center of the camera frame
+        # Find the center of the 640x480 display frame
         frame_h, frame_w = frame.shape[:2]
         frame_cx = frame_w // 2
         frame_cy = frame_h // 2
 
-        # Draw center dot and deadband circle on screen
+        # Draw crisp center dot and deadband circle on screen
         cv2.circle(frame, (frame_cx, frame_cy), 5, (0, 0, 255), -1)
         cv2.circle(frame, (frame_cx, frame_cy), DEADBAND, (0, 0, 255), 1)
 
@@ -73,7 +81,8 @@ try:
 
         # Move pan and tilt servos if a bottle is found
         if best_bottle is not None:
-            x1, y1, x2, y2 = map(int, best_bottle.xyxy[0])
+            # Multiply coordinates by 2 to map from 320x240 back to 640x480
+            x1, y1, x2, y2 = [int(v * 2) for v in best_bottle.xyxy[0]]
             bottle_cx = (x1 + x2) // 2
             bottle_cy = (y1 + y2) // 2
 
@@ -89,10 +98,10 @@ try:
             else:
                 pan.change_duty_cycle(0)
 
-            # Adjust tilt angle if outside deadband (direction inverted to match mount)
+            # Adjust tilt angle if outside deadband (max 85 deg to avoid physical stop)
             if abs(error_y) > DEADBAND:
                 step_y = max(-MAX_STEP, min(MAX_STEP, error_y * KP))
-                tilt_angle = max(20.0, min(120.0, tilt_angle - step_y))
+                tilt_angle = max(20.0, min(85.0, tilt_angle - step_y))
                 tilt.change_duty_cycle(angle_to_duty(tilt_angle))
             else:
                 tilt.change_duty_cycle(0)
@@ -104,7 +113,7 @@ try:
                 end="\r"
             )
 
-            # Draw bounding box, center dot, and tracking line
+            # Draw crisp bounding box, center dot, and tracking line
             cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
             cv2.circle(frame, (bottle_cx, bottle_cy), 5, (255, 0, 0), -1)
             cv2.line(frame, (frame_cx, frame_cy), (bottle_cx, bottle_cy), (0, 255, 255), 2)
@@ -122,8 +131,22 @@ try:
             pan.change_duty_cycle(0)
             tilt.change_duty_cycle(0)
 
-        # Show the video feed
-        cv2.imshow("YOLO Bottle Tracking", cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
+        # Calculate and draw live FPS on the top-left corner
+        curr_time = time.time()
+        fps = 1.0 / (curr_time - prev_time)
+        prev_time = curr_time
+        cv2.putText(
+            frame,
+            f"FPS: {fps:.1f}",
+            (10, 25),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (0, 255, 0),
+            2
+        )
+
+        # Display crisp 640x480 video window
+        cv2.imshow("YOLO Bottle Tracking", frame)
 
         # Press 'q' to quit
         if cv2.waitKey(1) & 0xFF == ord('q'):
