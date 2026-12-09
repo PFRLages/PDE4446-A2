@@ -1,37 +1,41 @@
 from picamera2 import Picamera2
 from ultralytics import YOLO
-from gpiozero import AngularServo
+from rpi_hardware_pwm import HardwarePWM
 import cv2
 import time
 
-# Setup pan (GPIO 18) and tilt (GPIO 19) servos for MG996R pulse range
-pan = AngularServo(18, min_angle=0, max_angle=180, min_pulse_width=0.0005, max_pulse_width=0.0025)
-tilt = AngularServo(19, min_angle=0, max_angle=180, min_pulse_width=0.0005, max_pulse_width=0.0025)
+# Setup hardware PWM (GPIO 18 = channel 0, GPIO 19 = channel 1)
+pan = HardwarePWM(pwm_channel=0, hz=50, chip=0)
+tilt = HardwarePWM(pwm_channel=1, hz=50, chip=0)
+
+# Convert angle (0-180 deg) to duty cycle (2.5% - 12.5% for 0.5ms - 2.5ms at 50Hz)
+def angle_to_duty(angle):
+    return 2.5 + (angle / 180.0) * 10.0
 
 # Move both servos to starting position
 pan_angle = 45.0
 tilt_angle = 45.0
-pan.angle = pan_angle
-tilt.angle = tilt_angle
+pan.start(angle_to_duty(pan_angle))
+tilt.start(angle_to_duty(tilt_angle))
 time.sleep(0.5)
 
-# Detach servos so they stop buzzing when still
-pan.value = None
-tilt.value = None
+# Cut PWM signal so motors stop buzzing when still
+pan.change_duty_cycle(0)
+tilt.change_duty_cycle(0)
 
-# Control tuning values
-DEADBAND = 30    # Ignore small errors near the center
-KP = 0.008       # Controls how fast the servos react to error
-MAX_STEP = 2.0   # Max degrees to move per frame so it doesn't overshoot
+# Control tuning values for 320x240 frame
+DEADBAND = 15    # Ignore small errors near the center
+KP = 0.035       # Controls how fast the servos react to error
+MAX_STEP = 6.0   # Max degrees to move per frame
 
 # Load the YOLO model
 model = YOLO("yolov8n.pt")
 
-# Setup the Raspberry Pi camera
+# Setup the Raspberry Pi camera at 320x240 for faster inference
 picam2 = Picamera2()
 picam2.configure(
     picam2.create_preview_configuration(
-        main={"size": (640, 480)}
+        main={"size": (320, 240)}
     )
 )
 picam2.start()
@@ -81,17 +85,17 @@ try:
             if abs(error_x) > DEADBAND:
                 step_x = max(-MAX_STEP, min(MAX_STEP, error_x * KP))
                 pan_angle = max(0.0, min(180.0, pan_angle - step_x))
-                pan.angle = pan_angle
+                pan.change_duty_cycle(angle_to_duty(pan_angle))
             else:
-                pan.value = None
+                pan.change_duty_cycle(0)
 
-            # Adjust tilt angle if outside deadband
+            # Adjust tilt angle if outside deadband (direction inverted to match mount)
             if abs(error_y) > DEADBAND:
                 step_y = max(-MAX_STEP, min(MAX_STEP, error_y * KP))
-                tilt_angle = max(20.0, min(160.0, tilt_angle + step_y))
-                tilt.angle = tilt_angle
+                tilt_angle = max(20.0, min(120.0, tilt_angle - step_y))
+                tilt.change_duty_cycle(angle_to_duty(tilt_angle))
             else:
-                tilt.value = None
+                tilt.change_duty_cycle(0)
 
             # Print error and current servo angles in terminal
             print(
@@ -114,9 +118,9 @@ try:
                 2
             )
         else:
-            # Stop sending pulses if no bottle is in view
-            pan.value = None
-            tilt.value = None
+            # Cut PWM pulses if no bottle is in view
+            pan.change_duty_cycle(0)
+            tilt.change_duty_cycle(0)
 
         # Show the video feed
         cv2.imshow("YOLO Bottle Tracking", cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
@@ -127,7 +131,7 @@ try:
 
 finally:
     # Stop servos and close camera safely
-    pan.value = None
-    tilt.value = None
+    pan.change_duty_cycle(0)
+    tilt.change_duty_cycle(0)
     picam2.stop()
     cv2.destroyAllWindows()
